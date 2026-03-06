@@ -1,0 +1,13 @@
+{
+  "urbanretailtoronto.com": {
+    "card":  ".team-member",
+    "name":  ".team-name",
+    "title": ".team-name h5"
+  },
+  "cushmanwakefield.com": {
+    "wait_for":       ".CoveoResult",
+    "next_page_click": ".coveo-pager-next .coveo-accessible-button",
+    "card":           ".CoveoResult",
+    "vcard_link":     "a[href*='GetVCard']"
+  }
+}
