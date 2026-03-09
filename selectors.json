@@ -9,5 +9,17 @@
     "next_page_click": ".coveo-pager-next .coveo-accessible-button",
     "card":           ".CoveoResult",
     "vcard_link":     "a[href*='GetVCard']"
+  },
+  "theagencyre.com": {
+    "card": "article.agent",
+    "name": "h3 a",
+    "title": "span.f-w-6"
+  },
+  "jll.com": {
+    "wait_for":        ".c-people-card-vertical",
+    "next_page_click": "button.c-pagination__btn-next",
+    "card":            ".c-people-card-vertical",
+    "name":            ".c-people-card-vertical__content-header",
+    "title":           ".c-people-card-vertical__content-body span"
   }
 }

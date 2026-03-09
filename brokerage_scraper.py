@@ -18,7 +18,7 @@ Options:
                           both the existing file and the new scrape.
     --config PATH         Path to a JSON file with site-specific CSS selectors
                           (default: selectors.json if present in current dir).
-    --output PATH         Output CSV path (default: contacts.csv).
+    --output PATH         Output CSV path (required — name it after the brokerage, e.g. cushman-wakefield.csv).
     --proxies PATH        Path to a text file with one proxy URL per line.
                           Proxies are rotated randomly per request.
     --log-level LEVEL     Logging verbosity: DEBUG, INFO, WARNING, ERROR
@@ -92,7 +92,7 @@ def configure_logging(level_name: str) -> None:
 # Configuration
 # ---------------------------------------------------------------------------
 
-CSV_COLUMNS = ["Email", "First Name", "Last Name", "Phone Number", "Job Title", "Company Name"]
+CSV_COLUMNS = ["Email", "Email Source", "First Name", "Last Name", "Phone Number", "Job Title", "Company Name"]
 
 # CSS class/id fragments that commonly indicate agent/broker cards
 AGENT_CLASS_HINTS = [
@@ -121,7 +121,7 @@ NAME_PREFIXES = {"mr", "mrs", "ms", "dr", "prof", "rev"}
 NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "phd", "esq", "crs", "gri", "abr"}
 
 # Pagination: link text patterns that indicate a "next page" link
-RE_NEXT_PAGE = re.compile(r"\bnext\b|»|›|→", re.IGNORECASE)
+RE_NEXT_PAGE = re.compile(r"\bnext\b|»|›|→|>>", re.IGNORECASE)
 
 # Rotate these User-Agents to reduce bot-detection fingerprinting (improvement #7)
 USER_AGENTS = [
@@ -397,9 +397,13 @@ def fetch_all_pages_playwright_click(
                 log.debug("Next-page button not found; pagination complete at page %d.", page_num)
                 break
 
-            # Some pagers hide the button but keep it in DOM — check visibility
+            # Some pagers hide the button but keep it in DOM — check visibility and enabled state
             if not next_btn.is_visible():
                 log.debug("Next-page button hidden; pagination complete at page %d.", page_num)
+                break
+
+            if not next_btn.is_enabled():
+                log.debug("Next-page button disabled; pagination complete at page %d.", page_num)
                 break
 
             log.debug("Clicking next-page button for page %d → %d.", page_num, page_num + 1)
@@ -479,6 +483,12 @@ def clean_text(text: str) -> str:
     text = unicodedata.normalize("NFKD", text)
     text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
     return " ".join(text.split()).strip()
+
+
+def slugify_name(name: str) -> str:
+    """Normalise a name component for email construction (lowercase ASCII letters and hyphens only)."""
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z\-]", "", name.lower())
 
 
 def split_full_name(full_name: str) -> tuple[str, str]:
@@ -986,6 +996,113 @@ def deduplicate_contacts(contacts: list[dict]) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Email pattern inference (for sites that hide contact emails behind forms)
+# ---------------------------------------------------------------------------
+
+_GENERIC_EMAIL_RE = re.compile(
+    r"^(info|contact|admin|support|noreply|no-reply|hello|office|reception|"
+    r"realestate|enquir|inquiry|enquiry|mail|webmaster|marketing|media|pr|"
+    r"careers|jobs|legal|privacy|security)@",
+    re.IGNORECASE,
+)
+
+_EMAIL_PATTERNS: list[tuple[str, object]] = [
+    ("first.last",  lambda f, l: f"{f}.{l}"),
+    ("f.last",      lambda f, l: f"{f[0]}.{l}" if f else ""),
+    ("flast",       lambda f, l: f"{f[0]}{l}" if f else ""),
+    ("firstlast",   lambda f, l: f"{f}{l}"),
+    ("first_last",  lambda f, l: f"{f}_{l}"),
+    ("last.first",  lambda f, l: f"{l}.{f}"),
+    ("first",       lambda f, l: f"{f}"),
+]
+
+
+def infer_email_pattern(
+    hostname: str,
+    contacts: list[dict],
+    proxy_list: list[str],
+) -> tuple | None:
+    """
+    Scan common pages on the brokerage domain for exposed email addresses,
+    determine the local-part pattern (e.g. first.last), and return
+    (pattern_label, email_domain, pattern_fn) or None if inconclusive.
+    """
+    log.info("Scanning %s for email address pattern...", hostname)
+    sample_emails: list[str] = []
+
+    for path in ["/contact", "/about", "/our-team", "/team", "/staff",
+                 "/about-us", "/contact-us", "/"]:
+        try:
+            html = fetch_html_requests(f"https://{hostname}{path}", proxy_list)
+            found = RE_EMAIL.findall(html)
+            real = [e for e in found if not _GENERIC_EMAIL_RE.match(e)]
+            sample_emails.extend(real)
+            log.debug("Found %d real email(s) on %s%s", len(real), hostname, path)
+            if len(sample_emails) >= 5:
+                break
+        except Exception as exc:
+            log.debug("Could not fetch %s%s: %s", hostname, path, exc)
+
+    if not sample_emails:
+        log.warning("No exposed emails found on %s — cannot infer pattern.", hostname)
+        return None
+
+    # Determine the most common email domain across samples
+    from collections import Counter
+    email_doms = [e.split("@")[1].lower() for e in sample_emails if "@" in e]
+    if not email_doms:
+        return None
+    email_domain = Counter(email_doms).most_common(1)[0][0]
+    local_parts = {
+        e.split("@")[0].lower()
+        for e in sample_emails
+        if "@" in e and e.split("@")[1].lower() == email_domain
+    }
+    log.debug("Sample local parts from %s: %s", email_domain, list(local_parts)[:6])
+
+    # Score each pattern by matching against contact names we already have
+    best_label, best_fn, best_score = None, None, 0
+    for label, fn in _EMAIL_PATTERNS:
+        score = 0
+        for c in contacts[:30]:
+            f = slugify_name(c.get("First Name", ""))
+            l = slugify_name(c.get("Last Name", ""))
+            if not f or not l:
+                continue
+            try:
+                guess = fn(f, l)
+            except (IndexError, TypeError):
+                continue
+            if guess in local_parts:
+                score += 1
+        if score > best_score:
+            best_score, best_label, best_fn = score, label, fn
+
+    # If no contact-name match, infer from the shape of local parts themselves
+    if best_score == 0:
+        dot_parts = [lp for lp in local_parts if "." in lp and len(lp.split(".")) == 2]
+        underscore_parts = [lp for lp in local_parts if "_" in lp]
+        avg_len = sum(len(lp) for lp in local_parts) / len(local_parts) if local_parts else 0
+        if dot_parts:
+            best_label, best_fn = "first.last", lambda f, l: f"{f}.{l}"
+        elif underscore_parts:
+            best_label, best_fn = "first_last", lambda f, l: f"{f}_{l}"
+        elif avg_len < 9:
+            best_label, best_fn = "flast", lambda f, l: f"{f[0]}{l}" if f else ""
+        else:
+            best_label, best_fn = "firstlast", lambda f, l: f"{f}{l}"
+
+    if best_fn is None:
+        return None
+
+    log.info(
+        "Inferred email pattern: %s@%s (name-match confidence: %d)",
+        best_label, email_domain, best_score,
+    )
+    return best_label, email_domain, best_fn
+
+
+# ---------------------------------------------------------------------------
 # CSV output
 # ---------------------------------------------------------------------------
 
@@ -1045,9 +1162,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output",
-        default="contacts.csv",
+        required=True,
         metavar="PATH",
-        help="Output CSV file path (default: contacts.csv).",
+        help="Output CSV file path (e.g. cushman-wakefield.csv). Required.",
     )
     parser.add_argument(
         "--append",
@@ -1104,6 +1221,39 @@ def main() -> None:
         log.warning("No contacts found on this page.")
     else:
         log.info("Total unique contact(s) found: %d", len(all_contacts))
+
+    # Mark scraped emails and infer missing ones if coverage is low
+    for c in all_contacts:
+        c["Email Source"] = "scraped" if c.get("Email") else ""
+
+    if all_contacts:
+        emails_present = sum(1 for c in all_contacts if c.get("Email"))
+        coverage = emails_present / len(all_contacts)
+        if coverage < 0.25:
+            log.info(
+                "Email coverage is %.0f%% — attempting to infer pattern from domain.",
+                coverage * 100,
+            )
+            hostname = urlparse(args.url).hostname or ""
+            result = infer_email_pattern(hostname, all_contacts, proxy_list)
+            if result:
+                pat_label, email_domain, pat_fn = result
+                filled = 0
+                for c in all_contacts:
+                    if not c.get("Email"):
+                        f = slugify_name(c.get("First Name", ""))
+                        l = slugify_name(c.get("Last Name", ""))
+                        if f and l:
+                            try:
+                                c["Email"] = f"{pat_fn(f, l)}@{email_domain}"
+                                c["Email Source"] = "inferred"
+                                filled += 1
+                            except (IndexError, TypeError):
+                                pass
+                log.info(
+                    "Filled %d inferred email(s) using pattern '%s@%s'.",
+                    filled, pat_label, email_domain,
+                )
 
     write_csv(all_contacts, args.output, append=args.append)
 
