@@ -1095,11 +1095,15 @@ def infer_email_pattern(
     if best_fn is None:
         return None
 
+    # Confidence: fraction of checked contacts whose name matched a real scraped email
+    checked = min(len(contacts), 30)
+    confidence = (best_score / checked * 100) if checked > 0 and best_score > 0 else 0
+
     log.info(
-        "Inferred email pattern: %s@%s (name-match confidence: %d)",
-        best_label, email_domain, best_score,
+        "Inferred email pattern: %s@%s (name-match confidence: %.0f%%)",
+        best_label, email_domain, confidence,
     )
-    return best_label, email_domain, best_fn
+    return best_label, email_domain, best_fn, confidence
 
 
 # ---------------------------------------------------------------------------
@@ -1237,23 +1241,55 @@ def main() -> None:
             hostname = urlparse(args.url).hostname or ""
             result = infer_email_pattern(hostname, all_contacts, proxy_list)
             if result:
-                pat_label, email_domain, pat_fn = result
-                filled = 0
-                for c in all_contacts:
-                    if not c.get("Email"):
-                        f = slugify_name(c.get("First Name", ""))
-                        l = slugify_name(c.get("Last Name", ""))
-                        if f and l:
-                            try:
-                                c["Email"] = f"{pat_fn(f, l)}@{email_domain}"
-                                c["Email Source"] = "inferred"
-                                filled += 1
-                            except (IndexError, TypeError):
-                                pass
-                log.info(
-                    "Filled %d inferred email(s) using pattern '%s@%s'.",
-                    filled, pat_label, email_domain,
-                )
+                pat_label, email_domain, pat_fn, confidence = result
+
+                # If confidence is below 90%, warn and ask for confirmation
+                # before writing potentially invalid inferred emails to CSV.
+                if confidence < 90:
+                    sample_contact = next(
+                        (c for c in all_contacts if not c.get("Email")
+                         and slugify_name(c.get("First Name", ""))
+                         and slugify_name(c.get("Last Name", ""))),
+                        None,
+                    )
+                    sample_email = ""
+                    if sample_contact:
+                        try:
+                            sf = slugify_name(sample_contact.get("First Name", ""))
+                            sl = slugify_name(sample_contact.get("Last Name", ""))
+                            sample_email = f"{pat_fn(sf, sl)}@{email_domain}"
+                        except (IndexError, TypeError):
+                            pass
+
+                    print(
+                        f"\n⚠️  LOW CONFIDENCE: Email pattern '{pat_label}@{email_domain}' "
+                        f"matched only {confidence:.0f}% of sampled contacts (threshold: 90%).\n"
+                        f"   Sample inferred address: {sample_email or 'n/a'}\n"
+                        f"   Before sending to the full list, send ONE test email to the sample "
+                        f"address above and confirm it does not bounce.\n"
+                    )
+                    confirm = input("   Proceed and write inferred emails to CSV anyway? [y/N] ").strip().lower()
+                    if confirm != "y":
+                        log.info("Skipping email inference at user request.")
+                        result = None
+
+                if result:
+                    filled = 0
+                    for c in all_contacts:
+                        if not c.get("Email"):
+                            f = slugify_name(c.get("First Name", ""))
+                            l = slugify_name(c.get("Last Name", ""))
+                            if f and l:
+                                try:
+                                    c["Email"] = f"{pat_fn(f, l)}@{email_domain}"
+                                    c["Email Source"] = "inferred"
+                                    filled += 1
+                                except (IndexError, TypeError):
+                                    pass
+                    log.info(
+                        "Filled %d inferred email(s) using pattern '%s@%s'.",
+                        filled, pat_label, email_domain,
+                    )
 
     write_csv(all_contacts, args.output, append=args.append)
 
